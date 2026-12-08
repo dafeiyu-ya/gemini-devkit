@@ -1,0 +1,102 @@
+name: devkit
+
+on:
+  push:
+    tags: ['devkit-*']
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 包名（10 个字符）
+        default: ai.geminia
+      tag:
+        description: 要发布的 tag（例如 devkit-2026.12.07）
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      T: ${{ inputs.target || 'ai.geminia' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 模块划分
+        run: node devkit/devkit.mjs modules --out out
+
+      - name: 构建整包
+        run: node devkit/devkit.mjs build --target "$T" --plan out/modules.plan.json --out out --cache cache
+
+      - name: 构建各模块
+        run: |
+          node devkit/devkit.mjs modules --plan out/modules.plan.json --build --target "$T" --out out/modules --cache cache
+          rm -f out/modules/*.tar
+          cp out/modules.plan.json out/modules/
+
+      - name: 签名 modules.json 与 devkit.lock.json
+        env:
+          INDEX_SIGNING_KEY: ${{ secrets.INDEX_SIGNING_KEY }}
+          REL: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          node -e 'const fs=require("fs"),f="out/modules/modules.json",j=JSON.parse(fs.readFileSync(f,"utf8"));j.release=process.env.REL||"";fs.writeFileSync(f,JSON.stringify(j,null,2))'
+          node scripts/sign-modules.mjs out/modules/modules.json
+          node -e 'const fs=require("fs"),f="out/devkit.lock.json",j=JSON.parse(fs.readFileSync(f,"utf8"));j.release=process.env.REL||"";fs.writeFileSync(f,JSON.stringify(j,null,2))'
+          node scripts/sign-modules.mjs out/devkit.lock.json
+
+      - name: 留存 glibc 包并预生成 gwpin 与 ldso
+        env:
+          REL: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          G=$(node -p "require('path').basename(require('./out/devkit.lock.json').packages.find((p) => p.name === 'glibc').file).replace(/:/g, '%3a')")
+          cp "cache/$G" out/glibc.deb
+          mkdir -p devkit/cache out/glibc
+          cp "cache/$G" "devkit/cache/$G"
+          cp out/modules/modules.json "devkit/cache/modules-${REL}.json"
+          cp "out/modules/devkit-base-${T}.tar.gz" "devkit/cache/devkit-base-${T}.tar.gz"
+          node -e '
+            const fs=require("fs"),c=require("crypto");
+            const rel=process.env.REL, t=process.env.T;
+            const modBuf=fs.readFileSync("out/modules/modules.json");
+            const lockBuf=fs.readFileSync("out/devkit.lock.json");
+            const lock=JSON.parse(lockBuf.toString("utf8"));
+            const pin={
+              tag: rel,
+              base: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${rel}/`,
+              target: t,
+              compat: lock.compat ?? 1,
+              gz: lock.gz,
+              tar: lock.tar,
+              lock: { file: "devkit.lock.json", sha256: c.createHash("sha256").update(lockBuf).digest("hex"), bytes: lockBuf.length },
+              modules: { file: "modules.json", sha256: c.createHash("sha256").update(modBuf).digest("hex"), bytes: modBuf.length },
+            };
+            fs.writeFileSync("out/devkit-pin.json", JSON.stringify(pin, null, 1) + "\n");
+          '
+          node devkit/devkit.mjs gwpin --pin out/devkit-pin.json --target "$T" --out "out/gwpin-${T}.json"
+          node devkit/devkit.mjs ldso --lock out/devkit.lock.json --target "$T" --vendored out/glibc --out "out/ldso-${T}.so"
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/devkit-') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"; [ -n "$TAG" ] || TAG="${GITHUB_REF#refs/tags/}"
+          GZ_SHA=$(node -p "require('./out/devkit.lock.json').gz.sha256")
+          SNAP=$(node -p "require('./out/devkit.lock.json').snapshot")
+          N=$(node -p "require('./out/devkit.lock.json').packages.length")
+          cat > notes.md <<NOTES
+          Gemini (\`$T\`) toolchain ($N components) built from official Termux repositories with same-length prefix relocation (\`com.termux\` → \`$T\`).
+
+          - Snapshot: $SNAP
+          - \`devkit-$T.tar.gz\` sha256: \`$GZ_SHA\`
+          NOTES
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md \
+            out/devkit-$T.tar.gz out/devkit.lock.json out/devkit.lock.json.sig out/SBOM.tsv \
+            out/modules/*.tar.gz out/modules/module-*.lock.json out/modules/SBOM-*.tsv out/modules/modules.json out/modules/modules.json.sig \
+            out/glibc.deb out/devkit-pin.json out/gwpin-$T.json out/glibc/ld-linux-aarch64.so.1 out/glibc/ld.json
