@@ -28,15 +28,40 @@ jobs:
         with:
           node-version: '22'
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+
+      - name: 自检 plan 记录与许可证投影
+        run: node --test devkit/plan-records.test.mjs
+
       - name: 模块划分
         run: node devkit/devkit.mjs modules --out out
 
+      - name: 重建 Go android/arm64（runtime argv 修正 + loader 回退）
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_ROOT" ] && [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "$ANDROID_SDK_ROOT/ndk" ]; then
+            NDK_ROOT=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          fi
+          NDK_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_TGT=$(ls "$NDK_BIN"/aarch64-linux-android24-clang "$NDK_BIN"/aarch64-linux-android26-clang "$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | head -n 1)
+          CXX_TGT="${CC_TGT}++"
+          [ -x "$CC_TGT" ] && [ -x "$CXX_TGT" ] || { echo "✗ 找不到 Android NDK aarch64-linux-android*-clang（NDK_ROOT=$NDK_ROOT）"; exit 1; }
+          mkdir -p out/ndk-bin
+          printf '#!/bin/sh\nexec "%s" "$@"\n' "$CC_TGT" > out/ndk-bin/aarch64-linux-android-clang
+          printf '#!/bin/sh\nexec "%s" "$@"\n' "$CXX_TGT" > out/ndk-bin/aarch64-linux-android-clang++
+          chmod +x out/ndk-bin/aarch64-linux-android-clang out/ndk-bin/aarch64-linux-android-clang++
+          PATH="$PWD/out/ndk-bin:$PATH" node devkit/go-rebuild.mjs --plan out/modules.plan.json --cache cache --out out/go-overlay --compile-only
+          rm -rf out/ndk-bin
+          cp out/go-overlay/rebuild-info.json out/go-rebuild-info.json
+
       - name: 构建整包
-        run: node devkit/devkit.mjs build --target "$T" --plan out/modules.plan.json --out out --cache cache
+        run: node devkit/devkit.mjs build --target "$T" --plan out/modules.plan.json --out out --cache cache --go-overlay out/go-overlay
 
       - name: 构建各模块
         run: |
-          node devkit/devkit.mjs modules --plan out/modules.plan.json --build --target "$T" --out out/modules --cache cache
+          node devkit/devkit.mjs modules --plan out/modules.plan.json --build --target "$T" --out out/modules --cache cache --go-overlay out/go-overlay
           rm -f out/modules/*.tar
           cp out/modules.plan.json out/modules/
 
@@ -97,6 +122,6 @@ jobs:
           - \`devkit-$T.tar.gz\` sha256: \`$GZ_SHA\`
           NOTES
           gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md \
-            out/devkit-$T.tar.gz out/devkit.lock.json out/devkit.lock.json.sig out/SBOM.tsv \
+            out/devkit-$T.tar.gz out/devkit.lock.json out/devkit.lock.json.sig out/SBOM.tsv out/go-rebuild-info.json \
             out/modules/*.tar.gz out/modules/module-*.lock.json out/modules/SBOM-*.tsv out/modules/modules.json out/modules/modules.json.sig \
             out/glibc.deb out/devkit-pin.json out/gwpin-$T.json out/glibc/ld-linux-aarch64.so.1 out/glibc/ld.json

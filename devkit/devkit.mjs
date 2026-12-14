@@ -16,7 +16,7 @@
 //
 //  为什么目标包名必须恰好 10 个字符：Termux 的前缀是编译期写死进二进制的，
 //  ELF 里是定长槽。"com.termux" 是 10 个字符，换成同样长的包名就是逐字节等长替换，
-//  RUNPATH、shebang、配置路径一次全对，不用打任何补丁。
+//  RUNPATH、shebang、配置路径一次全对。Go 例外：go-rebuild.mjs 修正 Android runtime argv 并补 exec 回退。
 //
 //  用法: node devkit.mjs build --target li.dsh.dkt [--groups core,build] [--out DIR]
 //        node devkit.mjs resolve [--groups ...]          只列闭包和体积
@@ -31,6 +31,8 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 import { execFileSync, execFile, spawn } from "node:child_process";
 import * as xzNs from "./vendor/xz-decompress/dist/package/xz-decompress.js";
+import { loadGoOverlay } from "./go-overlay.mjs";
+import { freezePlanRecord, restorePlanRecord, toLockPackageEntry } from "./plan-records.mjs";
 const xz = xzNs.default ?? xzNs;
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -72,6 +74,36 @@ function fetchUrl(url) {
     try { const b = curl(u, 1); if (u !== url) console.log(`  jsDelivr 主站取不到，改用 ${new URL(u).host}：${m[4]}`); return b; } catch (e) { err = e; }
   }
   throw err;
+}
+
+// GitHub Release 资产下载：CI / 本机带 GH_TOKEN 或 GITHUB_TOKEN 且 PATH 有 gh 时优先走已鉴权 gh release download，
+// 失败回落加固版 curl；一律先落 .part，由调用方验完 sha256 再原子 rename 到目标缓存文件
+function parseGhReleaseUrl(url) {
+  const m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/?#]+)$/.exec(String(url || ""));
+  if (!m) return null;
+  let tag, file;
+  try { tag = decodeURIComponent(m[3]); file = decodeURIComponent(m[4]); } catch { return null; }
+  if (!tag || !file || /[*?[\]/]/.test(file)) return null;
+  return { owner: m[1], repo: m[2], tag, file };
+}
+function downloadReleaseToPart(url, partPath) {
+  fs.mkdirSync(path.dirname(partPath), { recursive: true });
+  fs.rmSync(partPath, { force: true });
+  const gh = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) ? parseGhReleaseUrl(url) : null;
+  if (gh) {
+    try {
+      execFileSync("gh", ["release", "download", gh.tag, "-R", `${gh.owner}/${gh.repo}`, "-p", gh.file, "-O", partPath, "--clobber"], { stdio: "inherit" });
+      if (fs.existsSync(partPath) && fs.statSync(partPath).size > 0) return;
+    } catch (e) {
+      fs.rmSync(partPath, { force: true });
+      if (e.code !== "ENOENT") console.log(`  gh release download 失败（${e.message}），回落 curl…`);
+    }
+  }
+  execFileSync("curl", [
+    "-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "3",
+    "--connect-timeout", "20", "--max-time", "600",
+    "-o", partPath, url,
+  ], { stdio: "inherit" });
 }
 
 // ── 索引 ─────────────────────────────────────────────────────────────
@@ -805,14 +837,41 @@ const compVersion = (up) => (RECIPE_DIR ? `${COMP.version || up}-r${COMP.revisio
 // Termux 仓库池里的旧 glibc 包会被删：--release <工具包 Release 目录 URL> 时退回那里留存的 glibc.deb（devkit.yml 传上去的，同样核 sha256）
 // --vendored <目录>：源码树里随仓库存一份没改前缀的 ld.so（ld.json 记它出自哪个 glibc 包）。和锁文件对得上就直接用，构建不用联网；
 // 对不上（钉了新工具包）就照常下载，并把这份替换掉，提交即可
-//   node devkit.mjs ldso --lock <devkit.lock.json> [--target 包名] [--out 文件] [--release URL/] [--vendored 目录]
+//   node devkit.mjs ldso [--gwpin <gwpin.json>] [--lock <devkit.lock.json>] [--target 包名] [--out 文件] [--release URL/] [--vendored 目录]
 if (cmd === "ldso") {
-  const lock = JSON.parse(fs.readFileSync(opt("lock") || (() => { throw new Error("--lock <工具包的 devkit.lock.json> 必填"); })(), "utf8"));
+  const gwpinPath = opt("gwpin"), lockPath = opt("lock");
+  const vdir = opt("vendored"), vjson = vdir && path.join(vdir, "ld.json"), vso = vdir && path.join(vdir, "ld-linux-aarch64.so.1");
+  const vrec = vjson && fs.existsSync(vjson) ? JSON.parse(fs.readFileSync(vjson, "utf8")) : null;
+  const gwpin = gwpinPath ? JSON.parse(fs.readFileSync(gwpinPath, "utf8")) : null;
+  const gwLdSha = gwpin && ((gwpin.ldso && gwpin.ldso.sha256) || (gwpin.glibc && gwpin.glibc["ld-linux-aarch64.so.1"] && gwpin.glibc["ld-linux-aarch64.so.1"].sha256));
+  if (gwpinPath && !/^[0-9a-f]{64}$/.test(gwLdSha || "")) {
+    throw new Error(`${gwpinPath} 里没有有效的 ldso.sha256`);
+  }
+  // 离线快路径：--gwpin 已由 devkit-pin.json 密码学钉死；若仓库随带 ld.so 核过 ld.json 后改写出的 sha256 与 gwpin 一致，则 100% 离线产出
+  if (gwpin && vrec && vrec.sha256 && fs.existsSync(vso)) {
+    const raw = fs.readFileSync(vso);
+    if (sha256(raw) !== vrec.sha256) throw new Error(`${vso} 的 sha256 与 ld.json 不符`);
+    const target = opt("target", gwpin.target);
+    const [buf, n] = relocator(target).swap(raw);
+    const gotSha = sha256(buf);
+    if (gwpin.target === target && gotSha === gwLdSha) {
+      const out = opt("out", path.join(OUT, `ldso-${target}.so`));
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, buf, { mode: 0o755 });
+      console.log(`  用仓库里存的 ld.so（glibc ${vrec.version || "?"}，已核 gwpin sha256，离线）`);
+      console.log(`✓ ${out}  glibc ${vrec.version || "?"} · ${buf.length} 字节 · 前缀改写 ${n} 处 · sha256 ${gotSha}`);
+      process.exit(0);
+    }
+  }
+  if (!lockPath) {
+    throw new Error(gwpinPath
+      ? "仓库里存的 ld.so 与 gwpin.json 钉的 sha256 不符或缺失，需要提供 --lock <devkit.lock.json>"
+      : "--lock <工具包的 devkit.lock.json> 必填");
+  }
+  const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
   const target = opt("target", lock.target);
   const rec = lock.packages.find((p) => p.name === "glibc");
   if (!rec) throw new Error("锁文件里没有 glibc");
-  const vdir = opt("vendored"), vjson = vdir && path.join(vdir, "ld.json"), vso = vdir && path.join(vdir, "ld-linux-aarch64.so.1");
-  const vrec = vjson && fs.existsSync(vjson) ? JSON.parse(fs.readFileSync(vjson, "utf8")) : null;
   let raw = null;
   if (vrec && vrec.version === rec.version && vrec.deb === rec.sha256 && fs.existsSync(vso)) {
     raw = fs.readFileSync(vso);
@@ -829,13 +888,17 @@ if (cmd === "ldso") {
     console.log(`  ⚠ 已把 ${vdir} 换成 glibc ${rec.version} 的 ld.so，记得提交`);
   }
   const [buf, n] = relocator(target).swap(raw);
+  const gotSha = sha256(buf);
+  if (gwpin && gwpin.target === target && gotSha !== gwLdSha) {
+    throw new Error(`产出 ld.so 的 sha256 ${gotSha} 与 ${gwpinPath} 钉的 ${gwLdSha} 不符`);
+  }
   const out = opt("out", path.join(OUT, `ldso-${target}.so`));
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, buf, { mode: 0o755 });
-  console.log(`✓ ${out}  glibc ${rec.version} · ${buf.length} 字节 · 前缀改写 ${n} 处 · sha256 ${sha256(buf)}`);
+  console.log(`✓ ${out}  glibc ${rec.version} · ${buf.length} 字节 · 前缀改写 ${n} 处 · sha256 ${gotSha}`);
   process.exit(0);
 }
-// gwpin：网关和 claude 执行链上来自工具包的文件（node 及它要的库、termux-exec 的预加载库、glibc 的 ld.so 和 claude 要的库）
+// gwpin：网关自身执行链上来自工具包的文件（node 及它要的库、termux-exec 的预加载库）
 // 装好后应有的 sha256，build.sh 打进 APK（assets/gwpin.json）。应用起网关前按它核、把这些文件拷一份到
 // files/gw/（usr 外面：pkg 升级、工具包更新都碰不到），网关只从那里加载（安全 4 第 2 层，GwRuntime.java）。
 // 来源是钉住那一版工具包的基础模块包（已按目标包名改好前缀）：APK 钉的 devkit-pin.json → modules.json 的 sha256 → 基础模块包的 sha256，一路核下来。
@@ -844,8 +907,6 @@ if (cmd === "ldso") {
 //   node devkit.mjs gwpin --pin <devkit-pin.json> [--target 包名] [--out 文件] [--vendored 目录]
 // --target 和钉的工具包不是同一个包名时（开发版 cc.codrdev 用正式版的工具包），按同样的等长替换改一遍前缀再算
 const BIONIC_SYS = new Set(["libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so"]);
-// claude（Bun，glibc）要的：版本号写在 soname 里、多年不变，直接列
-const CLAUDE_GLIBC = ["ld-linux-aarch64.so.1", "libc.so.6", "librt.so.1", "libpthread.so.0", "libdl.so.2", "libm.so.6"];
 // 网关的库运行时按不带版本的名字 dlopen 的：libcrypto 初始化时 COMP_zlib 开 "libz.so"（strace 实测 11-05）。
 // files/gw 里没有就落到 RUNPATH 的 $PREFIX/lib，等于从 pkg 管的目录加载代码
 const GW_DLOPEN = ["libz.so"];
@@ -902,7 +963,7 @@ if (cmd === "gwpin") {
   const target = opt("target", pin.target);
   const out = opt("out", path.join(OUT, `gwpin-${target}.json`));
   const vdir = opt("vendored"), vfile = vdir && path.join(vdir, `gwpin-${target}.json`);
-  const key = `gwpin3:${pin.tag}:${pin.modules && pin.modules.sha256}`;   // 前缀是算法版本：收哪些文件的规则改了就换，仓库里存的旧结果自动作废
+  const key = `gwpin5:${pin.tag}:${pin.modules && pin.modules.sha256}`;   // 前缀是算法版本：收哪些文件的规则改了就换，仓库里存的旧结果自动作废
   if (vfile && fs.existsSync(vfile)) {
     const v = JSON.parse(fs.readFileSync(vfile, "utf8"));
     if (v.key === key && v.target === target) {
@@ -915,10 +976,11 @@ if (cmd === "gwpin") {
   const grab = (name, sha, local = name) => {
     const dest = path.join(CACHE, local);
     if (fs.existsSync(dest) && sha256(fs.readFileSync(dest)) === sha) return fs.readFileSync(dest);
-    execFileSync("curl", ["-fsSL", "--retry", "3", "-o", dest + ".part", pin.base + name], { stdio: "inherit" });
-    const b = fs.readFileSync(dest + ".part");
-    if (sha256(b) !== sha) { fs.rmSync(dest + ".part", { force: true }); throw new Error(`${name} 的 sha256 ${sha256(b)} 与钉的 ${sha} 不符`); }
-    fs.renameSync(dest + ".part", dest);
+    const part = dest + ".part";
+    downloadReleaseToPart(pin.base + name, part);
+    const b = fs.readFileSync(part);
+    if (sha256(b) !== sha) { fs.rmSync(part, { force: true }); throw new Error(`${name} 的 sha256 ${sha256(b)} 与钉的 ${sha} 不符`); }
+    fs.renameSync(part, dest);
     return b;
   };
   const mods = JSON.parse(grab("modules.json", pin.modules.sha256, `modules-${pin.tag}.json`).toString("utf8"));
@@ -959,20 +1021,11 @@ if (cmd === "gwpin") {
     }
   }
   for (const n of GW_DLOPEN) gw[n] = must("lib/" + n, "网关的库运行时 dlopen");
-  // glibc：claude 直接要的之外，glibc 自己还会按需 dlopen（libnss_*、libresolv…），--library-path 只给受保护的那份，
-  // 所以 glibc/lib 顶层所有 ELF 共享库（连软链的名字）都收进来，约 5 MB
-  const glibc = {};
-  for (const n of CLAUDE_GLIBC) glibc[n] = must("glibc/lib/" + n, "claude");
-  for (const r of files.keys()) {
-    const m = /^glibc\/lib\/([^/]+\.so(?:\.[\d.]+)?)$/.exec(r);
-    if (!m || glibc[m[1]]) continue;
-    const e = entry(r);
-    if (e && files.get(e.src).data.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) glibc[m[1]] = e;
-  }
-  const text = JSON.stringify({ target, key, gw, glibc }, null, 1) + "\n";
+  const ldso = must("glibc/lib/ld-linux-aarch64.so.1", "APK 随包 libldlinux.so 离线校验");
+  const text = JSON.stringify({ target, key, gw, ldso }, null, 1) + "\n";
   fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, text);
   if (vfile) { fs.mkdirSync(vdir, { recursive: true }); fs.writeFileSync(vfile, text); console.log(`  ⚠ 已更新 ${vfile}，记得提交`); }
-  console.log(`✓ ${out}  网关 ${Object.keys(gw).length} 个文件 · glibc ${Object.keys(glibc).length} 个`);
+  console.log(`✓ ${out}  网关 ${Object.keys(gw).length} 个文件 + ldso`);
   process.exit(0);
 }
 async function ldFromDeb(rec) { return ldFile(await ldDeb(rec)); }
@@ -983,9 +1036,16 @@ async function ldDeb(rec) {
     const rel = opt("release");
     if (!rel) throw e;
     console.log(`  Termux 仓库取不到 glibc ${rec.version}（${e.message}），改用 ${rel}glibc.deb`);
-    deb = await new Promise((res, rej) => execFile("curl", ["-fsSL", "--retry", "3", rel + "glibc.deb"], { encoding: "buffer", maxBuffer: 64 << 20 },
-      (err, out) => err ? rej(err) : res(out)));
-    if (sha256(deb) !== rec.sha256) throw new Error(`Release 上的 glibc.deb sha256 ${sha256(deb)} 与锁文件 ${rec.sha256} 不符`);
+    fs.mkdirSync(CACHE, { recursive: true });
+    const dest = path.join(CACHE, path.basename(rec.file || "glibc.deb").replace(/:/g, "%3a"));
+    const part = dest + ".part";
+    downloadReleaseToPart(rel + "glibc.deb", part);
+    deb = fs.readFileSync(part);
+    if (sha256(deb) !== rec.sha256) {
+      fs.rmSync(part, { force: true });
+      throw new Error(`Release 上的 glibc.deb sha256 ${sha256(deb)} 与锁文件 ${rec.sha256} 不符`);
+    }
+    fs.renameSync(part, dest);
   }
   return deb;
 }
@@ -1007,8 +1067,9 @@ const BASE = COMP ? JSON.parse(fs.readFileSync(opt("base") || (() => { throw new
 // （deb 进了缓存，后面几次打包不再联网；Termux 中途更新也不会让整包和模块对不上）
 const PLAN = cmd === "build" && opt("plan") ? JSON.parse(fs.readFileSync(opt("plan"), "utf8")) : null;
 const FROZEN = PLAN && PLAN.records;
+const REPOS_BY_NAME = new Map(REPOS.map((x) => [x.name || "main", x]));
 const idx = FROZEN ? {
-  pkgs: new Map(Object.entries(FROZEN).map(([n, r]) => [n, { name: n, ...r, repo: REPOS.find((x) => (x.name || "main") === r.repo) || REPOS[0] }])),
+  pkgs: new Map(Object.entries(FROZEN).map(([n, r]) => [n, restorePlanRecord(n, r, REPOS_BY_NAME)])),
   provides: new Map(), date: PLAN.snapshot,
 } : await loadIndex(COMP ? [...REPOS, ...(COMP.repos || []).map((n) => MAN.extraRepos[n])] : REPOS);
 let baseDeps = [];          // 组件依赖链里、由底座提供的包（名字 + 底座里的版本）：市场据此判断换底座后要不要重新真机验证
@@ -1045,6 +1106,9 @@ if (cmd === "resolve" || (COMP && args.includes("--dry"))) {
   for (const n of names) { const p = idx.pkgs.get(n); console.log(`  ${n.padEnd(28)} ${p.version.padEnd(18)} ${mb(p.isize)}`); }
   process.exit(0);
 }
+
+const GO_OVERLAY = (cmd === "build" || cmd === "component") && names.includes("golang")
+  ? loadGoOverlay(opt("go-overlay"), idx.pkgs.get("golang"), path.join(HERE, "go-android-loader.patch")) : null;
 
 // ── 模块划分（见 devkit.json 的 modules）────────────────────────────────
 // 基础模块的闭包先算；其余模块只要超出基础的那部分。被两个以上模块用到、又不小于 sharedMinMB 的包
@@ -1111,8 +1175,7 @@ function makePlan() {
   console.log(`  整包（不含 ${Object.keys(MAN.modules).filter((id) => MAN.modules[id].full === false).join("、") || "—"}）：${full.length} 包，下载 ${mb(fd)}，解包 ${mb(fi)}`);
   const plan = {
     snapshot: idx.date, base: P.baseId, sharedMinMB: MAN.sharedMinMB || 50, full,
-    records: Object.fromEntries(names.map((n) => { const p = idx.pkgs.get(n);
-      return [n, { version: p.version, file: p.file, sha256: p.sha256, size: p.size, isize: p.isize, source: p.source, homepage: p.homepage, deps: p.deps, repo: p.repo.name || "main" }]; })),
+    records: Object.fromEntries(names.map((n) => [n, freezePlanRecord(idx.pkgs.get(n))])),
     blocks: [
       { id: P.baseId, kind: "base", deps: [], packages: P.base },
       ...P.layers.map((l) => ({ id: l.id, kind: "shared", deps: [P.baseId], users: l.users, packages: [...l.names].sort() })),
@@ -1139,7 +1202,8 @@ if (cmd === "modules") {
   if (args.includes("--build")) for (const b of plan.blocks) {
     console.log(`\n━━ ${b.id}（${b.kind}，${b.packages.length} 包）`);
     execFileSync(process.execPath, [new URL(import.meta.url).pathname, "build", "--block", b.id, "--plan", planFile,
-      "--target", target, "--out", OUT, "--cache", CACHE], { stdio: "inherit" });
+      "--target", target, "--out", OUT, "--cache", CACHE,
+      ...(opt("go-overlay") ? ["--go-overlay", path.resolve(opt("go-overlay"))] : [])], { stdio: "inherit" });
   }
   // 合并：跨块同一路径内容必须相同（共用小包是同一份文件）；alternatives 同组不能两块各给一个
   const owner = new Map(), alt = new Map(), bad = [];
@@ -1256,6 +1320,8 @@ if (cmd === "build" || cmd === "component") {
         if (e.type === "2") { tw.add({ name: clean, type: "2", mode: 0o777, mtime: e.mtime, link: R.swap(Buffer.from(e.link))[0].toString() }); continue; }
         if (e.type === "1") { tw.add({ name: clean, type: "1", mode: e.mode, mtime: e.mtime, link: R.pathOf(e.link) || e.link }); continue; }
         if (e.type !== "0" && e.type !== "7") continue;
+        let input = e.data;
+        if (n === "golang") input = GO_OVERLAY.replace(clean, input);
         // 带签名的 phar（文件尾有 GBMB 签名魔数，composer 就是）：动任何字节 PHP 都会以「签名不符」拒跑
         // （首发 php 模块真机实测抓到）。可执行 CLI phar（带 shebang、非 .phar 扩展名）原样放成 .phar 并写绝对路径包装脚本；
         // 库类 .phar（被 PHP require 加载的）原样保留、跳过前缀替换以免破坏签名。
@@ -1285,7 +1351,7 @@ if (cmd === "build" || cmd === "component") {
           continue;
         }
         // zip 类归档要下潜到压缩条目内部再改一遍，flat 替换在里面找不到模式
-        const [data, k] = looksLikeZip(clean) ? rewriteZip(e.data, R.swap) : R.swap(e.data);
+        const [data, k] = looksLikeZip(clean) ? rewriteZip(input, R.swap) : R.swap(input);
         if (k) { hit += k; patchedFiles++; }
         if (/\/ensurepip\/__init__\.py$/.test(clean)) ensurepipVer = (/^_PIP_VERSION = "([^"]+)"/m.exec(data.toString("utf8")) || [])[1] || null;
         if (!COMP && !BLOCK && /^usr\/(?:glibc\/)?lib\/[^/]+\.so(?:\.[\d.]+)?$/.test(clean)) {
@@ -1295,15 +1361,18 @@ if (cmd === "build" || cmd === "component") {
         tw.add({ name: clean, type: "0", mode: e.mode, mtime: e.mtime, data });
         files++;
       }
+      if (n === "golang") {
+        GO_OVERLAY.finish();
+        console.log(`\n  Go overlay 已替换 ${GO_OVERLAY.count} 个文件（runtime argv 修正 + EACCES loader 回退）`);
+      }
       if (pkgSonames.size) abiSonames[n] = [...pkgSonames].sort();
       patchedHits += hit;
       // var/lib/dpkg/info/<包>.list：我们不带 dpkg，但有的 postinst 拿它判断"某个包装没装"。
       // 实测：python 的 postinst 看不到 python-pip.list，就认定 pip 是旧版残留，把刚解出来的 pip 整个删掉。
       tw.add({ name: `usr/var/lib/dpkg/info/${n}.list`, type: "0", mode: 0o644, mtime: 0, data: Buffer.from(listing.join("\n") + "\n") });
       lock.push({
-        name: n, repo: p.repo.name || "main", version: p.version, license: p.license || "-", source: p.source, file: p.file, sha256: p.sha256, size: p.size,
-        homepage: p.homepage,
-        recipe: `https://github.com/termux/termux-packages/tree/master/packages/${p.source}`,
+        ...toLockPackageEntry(p),
+        ...(n === "golang" ? { rebuild: GO_OVERLAY.info } : {}),
       });
       console.log(` ${String(files).padStart(5)} 文件  改写 ${hit}`);
     } finally {
